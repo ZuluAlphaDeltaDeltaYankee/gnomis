@@ -7,9 +7,7 @@
 <style>
 html,body{margin:0;height:100%;background:#14110f;color:#f3ead9;font:16px system-ui,sans-serif;overflow:hidden}
 #unity-canvas{width:100%;height:100%;display:block;outline:none}
-#load{position:fixed;inset:0;display:grid;place-content:center;gap:12px;text-align:center;background:#14110f}
-progress{width:min(320px,70vw);accent-color:#7bbf5a}
-#msg{position:fixed;left:0;right:0;bottom:0;padding:10px;background:#7a1f1f;white-space:pre-wrap;display:none}
+#msg{position:fixed;z-index:20;left:0;right:0;bottom:0;padding:10px;background:#7a1f1f;white-space:pre-wrap;display:none}
 </style>
 <script src="config.js"></script>
 <script>
@@ -34,7 +32,7 @@ progress{width:min(320px,70vw);accent-color:#7bbf5a}
 // Hosts such as Cloudflare refuse files over 25 MB, so the build cuts them into 20 MB parts and lists them here (see PortBuild.Split).
 // Requests for the whole file are answered by joining its parts. Each part is saved in the browser: a whole file this big is refused
 // by the browser's cache, while parts also let an interrupted download carry on where it stopped.
-window.GNOMIUM_PARTS = { "Build/WebBuildNoLamp.data": { size: 598062395, part: 20000000, hash: "51d8e44963bc" }, "Build/WebBuildNoLamp.wasm": { size: 106426491, part: 20000000, hash: "faf4811b1905" } };
+window.GNOMIUM_PARTS = { "Build/WebBuildNext.data.unityweb": { size: 529337997, part: 20000000, hash: "8888bfb6ff47" } };
 (function () {
   var real = window.fetch.bind(window), files = {}, AHEAD = 4, TRIES = 4, STORE = "gnomium-parts";
   Object.keys(window.GNOMIUM_PARTS).forEach(function (name) { files[new URL(name, document.baseURI).href] = window.GNOMIUM_PARTS[name]; });
@@ -50,7 +48,7 @@ window.GNOMIUM_PARTS = { "Build/WebBuildNoLamp.data": { size: 598062395, part: 2
   function part(url, size) {
     return store.then(function (c) {
       return (c ? c.match(url).then(function (r) { return r && r.arrayBuffer(); }).catch(function () {}) : Promise.resolve()).then(function (saved) {
-        if (saved && saved.byteLength === size) return new Uint8Array(saved);
+        if (saved && saved.byteLength === size) { progress(size); return new Uint8Array(saved); }
         return download(url, size, TRIES).then(function (bytes) {
           if (c) c.put(url, new Response(bytes)).catch(function () {}); // a full disk only means downloading again next time
           return bytes;
@@ -58,14 +56,24 @@ window.GNOMIUM_PARTS = { "Build/WebBuildNoLamp.data": { size: 598062395, part: 2
       });
     });
   }
+  function progress(n) { if (window.PortLoader) PortLoader.assetProgress(n); }
+  // Unity does not report a failed download, so the loading screen is told here.
+  function failed() { if (window.PortLoader && !window.unityInstance) PortLoader.fail("The game could not be downloaded. Check your connection and refresh to try again."); }
   function download(url, size, tries) {
+    var got = 0;
     return real(url).then(function (r) {
       if (!r.ok) throw new Error("Game file part failed to download (" + r.status + "): " + url);
-      return r.arrayBuffer();
-    }).then(function (b) {
-      if (b.byteLength !== size) throw new Error("Game file part has the wrong size: " + url);
-      return new Uint8Array(b);
+      var reader = r.body.getReader(), bytes = new Uint8Array(size);
+      return (function read() {
+        return reader.read().then(function (x) {
+          if (x.done ? got !== size : got + x.value.length > size) throw new Error("Game file part has the wrong size: " + url);
+          if (x.done) return bytes;
+          bytes.set(x.value, got); got += x.value.length; progress(x.value.length);
+          return read();
+        });
+      })();
     }).catch(function (e) {
+      progress(-got); // this part starts over
       if (tries <= 1) throw e;
       return new Promise(function (done) { setTimeout(done, 1000 * (TRIES - tries + 1)); }).then(function () { return download(url, size, tries - 1); });
     });
@@ -73,7 +81,11 @@ window.GNOMIUM_PARTS = { "Build/WebBuildNoLamp.data": { size: 598062395, part: 2
   window.fetch = function (input, init) {
     var url = new URL(typeof input === "string" ? input : input.url || String(input), document.baseURI).href, f = files[url];
     var method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
-    if (!f || method !== "GET") return real(input, init);
+    if (!f || method !== "GET") {
+      var answer = real(input, init);
+      if (method === "GET" && url.indexOf(new URL("Build/", document.baseURI).href) === 0) answer.then(function (r) { if (!r.ok) failed(); }, failed);
+      return answer;
+    }
     var count = Math.ceil(f.size / f.part), next = 0, queue = [], stopped = false;
     function more() {
       while (!stopped && next < count && queue.length < AHEAD) {
@@ -86,7 +98,7 @@ window.GNOMIUM_PARTS = { "Build/WebBuildNoLamp.data": { size: 598062395, part: 2
       pull: function (out) {
         more();
         if (!queue.length) { out.close(); return; }
-        return queue.shift().then(function (bytes) { more(); out.enqueue(bytes); }, function (e) { stopped = true; throw e; });
+        return queue.shift().then(function (bytes) { more(); out.enqueue(bytes); }, function (e) { stopped = true; failed(); throw e; });
       },
       cancel: function () { stopped = true; }
     }), { headers: { "Content-Length": String(f.size), "Content-Type": "application/octet-stream" } }));
@@ -120,16 +132,16 @@ window.GNOMIUM_PARTS = { "Build/WebBuildNoLamp.data": { size: 598062395, part: 2
 </head>
 <body>
 <canvas id="unity-canvas" tabindex="-1"></canvas>
-<div id="load"><div>Gnomium</div><progress id="bar" max="1" value="0"></progress></div>
 <div id="msg" role="alert"></div>
+<script src="port-loader.js"></script>
 <script>
 var canvas = document.querySelector("#unity-canvas"), msg = document.querySelector("#msg");
 function banner(text, type) { if (type !== "error") { console.warn(text); return; } msg.textContent = text; msg.style.display = "block"; }
 var config = {
   arguments: [],
-  dataUrl: "Build/WebBuildNoLamp.data",
-  frameworkUrl: "Build/WebBuildNoLamp.framework.js",
-  codeUrl: "Build/WebBuildNoLamp.wasm",
+  dataUrl: "Build/WebBuildNext.data.unityweb",
+  frameworkUrl: "Build/WebBuildNext.framework.js.unityweb",
+  codeUrl: "Build/WebBuildNext.wasm.unityweb",
   streamingAssetsUrl: "StreamingAssets",
   companyName: "GamesByFobri",
   productName: "Gnomium",
@@ -140,12 +152,23 @@ var config = {
   showBanner: banner
 };
 var s = document.createElement("script");
-s.src = "Build/WebBuildNoLamp.loader.js";
-s.onerror = function () { banner("The game files could not be loaded.", "error"); };
+s.src = "Build/WebBuildNext.loader.js";
+PortLoader.assetTotal(Object.keys(GNOMIUM_PARTS).reduce(function (n, k) { return n + GNOMIUM_PARTS[k].size; }, 0));
+// The loading screen goes away once Unity has drawn five frames.
+function countFrames() {
+  var P = WebGL2RenderingContext.prototype, names = ["drawElements", "drawArrays", "drawElementsInstanced", "drawArraysInstanced"], real = names.map(function (n) { return P[n]; });
+  names.forEach(function (n, i) { P[n] = function () { PortLoader.state.draws++; return real[i].apply(this, arguments); }; });
+  (function frame() {
+    if (PortLoader.state.draws > 0) PortLoader.state.frames++;
+    if (PortLoader.state.frames < 5) requestAnimationFrame(frame);
+    else names.forEach(function (n, i) { P[n] = real[i]; });
+  })();
+}
+s.onerror = function () { PortLoader.fail("The game files could not be loaded. Refresh to try again."); };
 s.onload = function () {
-  createUnityInstance(canvas, config, function (p) { document.querySelector("#bar").value = p; })
-    .then(function (u) { window.unityInstance = u; document.querySelector("#load").remove(); canvas.focus(); })
-    .catch(function (e) { banner(String(e), "error"); });
+  createUnityInstance(canvas, config, function (p) { if (p >= 0.9) PortLoader.starting(); })
+    .then(function (u) { window.unityInstance = u; countFrames(); canvas.focus(); })
+    .catch(function (e) { console.error(e); if (!PortLoader.state.error) PortLoader.fail(String(e).split("\n")[0]); });
 };
 document.body.appendChild(s);
 </script>
